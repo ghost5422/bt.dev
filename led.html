@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>BerkayDev LED Equalizer</title>
+<style>
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:#000;overflow:hidden;overscroll-behavior:none}body{position:fixed;inset:0;font-family:system-ui,-apple-system,sans-serif}canvas{display:block;position:absolute;inset:0;width:100%;height:100%;background:#000}#start{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:16px;padding:24px;text-align:center;background:#000;color:#fff}#start[hidden]{display:none}button{font:600 16px system-ui;background:#141414;color:#fff;border:1px solid #555;border-radius:12px;padding:15px 24px;cursor:pointer;touch-action:manipulation}button:disabled{opacity:.5}#message{max-width:340px;font-size:13px;color:#999;line-height:1.6;margin:0}#message:empty{display:none}
+</style>
+</head>
+<body>
+<canvas id="spectrum" aria-label="Canlı LED ses spektrumu"></canvas>
+<div id="start"><button id="activate">Mikrofonu başlat</button><p id="message" role="status"></p></div>
+<script>
+'use strict';
+const canvas=document.getElementById('spectrum');
+const ctx=canvas.getContext('2d',{alpha:false});
+const overlay=document.getElementById('start');
+const button=document.getElementById('activate');
+const message=document.getElementById('message');
+// Each column keeps one vivid colour, just like a physical LED spectrum panel.
+const palette=['#ff1010','#ff00e5','#00e9ff','#2025ff','#ffff00','#ff00e5','#00e9ff','#ff00e5','#2025ff','#00f52b','#ffff00','#ff1010','#00e9ff','#ff1010','#ff00e5','#00e9ff','#ff1010','#00f52b','#ffff00','#ff00e5','#ff1010','#00e9ff','#00f52b','#00e9ff'];
+let audio, analyser, source, stream, bins, wave, lock, frame=0;
+let columns=0, rows=18, width=0,height=0, bands=[],levels=[],peaks=[],holds=[],last=0,reference=-42;
+function resize(){
+  const rect=canvas.getBoundingClientRect();
+  width=Math.max(1,rect.width);height=Math.max(1,rect.height);
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
+  ctx.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
+  const next=width/height>=1.15?24:14;
+  rows=width/height>=1.15?18:24;
+  if(next!==columns){columns=next;levels=Array(columns).fill(0);peaks=Array(columns).fill(0);holds=Array(columns).fill(0);makeBands();}
+  ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
+}
+function makeBands(){
+  if(!analyser)return;
+  const hz=audio.sampleRate/analyser.fftSize;
+  const low=30, high=Math.min(16000,audio.sampleRate*0.47);
+  bands=Array.from({length:columns},(_,i)=>{
+    const a=low*Math.pow(high/low,i/columns),b=low*Math.pow(high/low,(i+1)/columns);
+    const from=Math.max(1,Math.floor(a/hz));
+    return [from,Math.min(analyser.frequencyBinCount,Math.max(from+1,Math.ceil(b/hz)))];
+  });
+}
+function draw(now){
+  frame=requestAnimationFrame(draw);
+  const dt=Math.min(0.07,last?(now-last)/1000:1/60);last=now;
+  analyser.getFloatFrequencyData(bins);
+  analyser.getFloatTimeDomainData(wave);
+  let sum=0;for(let i=0;i<wave.length;i++)sum+=wave[i]*wave[i];
+  const rmsDb=20*Math.log10(Math.max(1e-8,Math.sqrt(sum/wave.length)));
+  const silent=rmsDb < -68;
+  // Logarithmically spaced bands: bass on the left, vocal/mids in the middle, treble on the right.
+  const values=bands.map(([a,b])=>{
+    let power=0,peak=-120;
+    for(let j=a;j<b;j++){const db=bins[j];if(Number.isFinite(db)){power+=Math.pow(10,db/10);peak=Math.max(peak,db);}}
+    const avg=10*Math.log10(Math.max(1e-12,power/(b-a)));
+    return 0.65*peak+0.35*avg;
+  });
+  const strongest=Math.max(...values);
+  // Slow automatic level tracking keeps quiet/loud music visually balanced.
+  if(!silent){const target=Math.max(-68,Math.min(-15,strongest+4));reference+=(target-reference)*(1-Math.exp(-dt/(target>reference?0.22:3.8)));}
+  const floor=Math.max(-96,reference-51);
+  const marginX=width*0.018,marginY=height*0.025;
+  const cellW=(width-2*marginX)/columns,cellH=(height-2*marginY)/rows;
+  const gapX=Math.max(2,cellW*0.13),gapY=Math.max(2,cellH*0.15);
+  ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);
+  for(let i=0;i<columns;i++){
+    const raw=silent?0:Math.max(0,Math.min(1,(values[i]-floor)/(reference-floor)));
+    const target=raw<0.055?0:Math.pow(raw,1.45)*rows;
+    // Fast attack, smooth release; a separate floating peak LED drops after a short hold.
+    levels[i]+=(target-levels[i])*(1-Math.exp(-dt/(target>levels[i]?0.045:0.18)));
+    if(levels[i]>=peaks[i]){peaks[i]=levels[i];holds[i]=now+230;}
+    else if(now>holds[i])peaks[i]=Math.max(levels[i],peaks[i]-dt*12);
+    if(silent&&levels[i]<0.35){levels[i]=0;if(peaks[i]<0.5)peaks[i]=0;}
+    const count=Math.min(rows,Math.round(levels[i]));
+    const peakIndex=Math.min(rows-1,Math.ceil(peaks[i])-1);
+    const color=palette[i%palette.length];
+    const x=marginX+i*cellW+gapX/2;
+    ctx.fillStyle=color;ctx.shadowColor=color;ctx.shadowBlur=Math.min(6,cellH*0.15);
+    for(let j=0;j<count;j++){
+      const y=height-marginY-(j+1)*cellH+gapY/2;
+      ctx.fillRect(x,y,cellW-gapX,cellH-gapY);
+    }
+    if(peakIndex>=count&&peakIndex>=0&&peaks[i]>0.5){
+      const y=height-marginY-(peakIndex+1)*cellH+gapY/2;
+      ctx.fillRect(x,y,cellW-gapX,cellH-gapY);
+    }
+    ctx.shadowBlur=0;
+  }
+}
+async function keepAwake(){try{if(navigator.wakeLock&&document.visibilityState==='visible'&&(!lock||lock.released))lock=await navigator.wakeLock.request('screen');}catch{}}
+async function start(){
+  button.disabled=true;message.textContent='';
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Mikrofon için sayfayı HTTPS üzerinden Safari veya Chrome ile aç.');
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC)throw new Error('Bu tarayıcı ses analizini desteklemiyor.');
+    audio=new AC();await audio.resume();
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1},video:false});
+    await audio.resume();
+    analyser=audio.createAnalyser();analyser.fftSize=8192;analyser.smoothingTimeConstant=0.18;
+    source=audio.createMediaStreamSource(stream);source.connect(analyser); // No speaker connection: prevents feedback.
+    bins=new Float32Array(analyser.frequencyBinCount);wave=new Float32Array(analyser.fftSize);
+    resize();makeBands();overlay.hidden=true;last=0;frame=requestAnimationFrame(draw);keepAwake();
+    stream.getAudioTracks().forEach(track=>track.addEventListener('ended',()=>stop('Mikrofon bağlantısı kesildi. Tekrar başlatabilirsin.')));
+  }catch(e){stop(e.name==='NotAllowedError'?'Mikrofon izni verilmedi. Tarayıcı ayarlarından izin verip tekrar dene.':e.name==='NotFoundError'?'Mikrofon bulunamadı.':e.message||'Mikrofon açılamadı.');}
+}
+function stop(reason=''){
+  cancelAnimationFrame(frame);if(stream)stream.getTracks().forEach(t=>t.stop());if(audio&&audio.state!=='closed')audio.close().catch(()=>{});if(lock&&!lock.released)lock.release().catch(()=>{});stream=null;audio=null;analyser=null;source=null;last=0;reference=-42;
+  levels.fill(0);peaks.fill(0);holds.fill(0);ctx.fillStyle='#000';ctx.fillRect(0,0,width,height);overlay.hidden=false;button.disabled=false;message.textContent=reason;
+}
+button.addEventListener('click',start);
+// Optional fullscreen on double tap/click; iPhone Safari may not support this API.
+canvas.addEventListener('dblclick',()=>{const el=document.documentElement;if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{});else if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});});
+window.addEventListener('resize',resize);window.visualViewport?.addEventListener('resize',resize);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&audio){audio.resume().catch(()=>{});keepAwake();}});
+window.addEventListener('pagehide',()=>{if(audio)stop();});
+resize();
+</script>
+</body>
+</html>

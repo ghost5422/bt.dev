@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>BerkayDev Classic Equalizer V12</title>
+<style>
+*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;background:#000;overflow:hidden}body{position:fixed;inset:0;font:15px system-ui,-apple-system,sans-serif;color:#fff}canvas{display:block;position:absolute;top:0;left:0;width:100%;height:100%;touch-action:manipulation}button{font:inherit;color:#eee;background:#121212;border:1px solid #393939;border-radius:10px;padding:13px 21px;cursor:pointer}button:disabled{opacity:.5}#start{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;background:#000;text-align:center}#start[hidden],#controls[hidden]{display:none}#msg{max-width:370px;color:#aaa;font-size:13px;line-height:1.5;margin:0}#msg:empty{display:none}#controls{position:absolute;top:16px;right:16px;top:max(16px,env(safe-area-inset-top));right:max(16px,env(safe-area-inset-right));display:flex;gap:8px}#controls button{padding:10px 14px;font-size:13px;background:rgba(20,20,20,.94)}
+</style>
+</head>
+<body>
+<canvas id="screen" aria-label="Canlı müzik spektrumu"></canvas>
+<div id="start"><button id="go">Mikrofonu başlat</button><button id="goFull">Tam ekran başlat</button><p id="msg" role="status"></p></div>
+<div id="controls" hidden><button id="full">Tam ekran</button><button id="stop">Durdur</button></div>
+<script>
+(function(){
+'use strict';
+var canvas=document.getElementById('screen'),ctx=canvas.getContext('2d',{alpha:false});
+var start=document.getElementById('start'),msg=document.getElementById('msg'),controls=document.getElementById('controls');
+var go=document.getElementById('go'),goFull=document.getElementById('goFull');
+var audio=null,analyser=null,source=null,stream=null,wake=null,raf=0,hideTimer=0,running=false,busy=false;
+var W=1,H=1,cols=0,rows=32,levels=[],bands=[],spectrum,wave,noise=[],dbs=[],groupPeaks=[],gate=false,last=0,quiet=0;
+var SENSITIVITY=0.60; // Sabit hassasiyet: %60. Mikrofonun donanımsal kazancı değildir.
+var cellW=1,cellH=1,x0=0,baseline=0,segW=1,segH=1,palette=[],dark=[],glow=[];
+function clamp(x,a,b){return Math.max(a,Math.min(b,x));}
+function lerp(a,b,t){return a+(b-a)*t;}
+function smooth(a,b,dt,tau){return lerp(a,b,1-Math.exp(-dt/tau));}
+// Her sütunun sabit, farklı bir neon rengi vardır. Renkler yan yana karışık dizilir.
+var mixedColors=[[255,36,48],[40,255,35],[255,231,24],[35,92,255],[0,238,255],[255,119,16],[255,255,255]];
+var colorOrder=[0,1,2,3,4,0,2,1,5,3,6,4,1,0,3,2,4,5,1,6,0,3,2,4,1,5,0,2,3,1,4,6,2,0,5,3,1,4,2,0];
+function rgb(c,m){return 'rgb('+c.map(function(v){return Math.round(v*m);}).join(',')+')';}
+function resize(){
+ var rect=canvas.getBoundingClientRect();W=Math.max(1,rect.width);H=Math.max(1,rect.height);
+ var d=Math.min(window.devicePixelRatio||1,2,Math.sqrt(4200000/(W*H)));
+ canvas.width=Math.max(1,Math.round(W*d));canvas.height=Math.max(1,Math.round(H*d));ctx.setTransform(canvas.width/W,0,0,canvas.height/H,0,0);
+ var wide=W/H>=1.15,n=wide?(W>=1000?40:32):22;
+ if(n!==cols){cols=n;levels=new Array(n).fill(0);makeBands();}
+ rows=wide?32:30; x0=W*.035;cellW=(W-x0*2)/cols;
+ cellH=Math.min(H*(wide?.78:.53)/rows,cellW*.53);baseline=(H+rows*cellH)/2;
+ segW=cellW*.80;segH=cellH*.69;
+ palette=[];dark=[];glow=[];
+ for(var i=0;i<cols;i++){
+  var c=mixedColors[colorOrder[i%colorOrder.length]];
+  palette[i]=[];dark[i]=[];glow[i]=[];
+  for(var r=0;r<rows;r++){
+   palette[i].push(rgb(c,.82+.18*r/Math.max(1,rows-1)));
+   dark[i].push(rgb(c,.035));glow[i].push(rgb(c,.24));
+  }
+ }
+ draw(false);
+}
+// Renkler sütuna sabittir; frekanslar soldan sağa sıralanır.
+// Ayrı logaritmik alt bantlar: bass, low-mid, mid, upper-mid, treble, air.
+function makeBands(){
+ if(!analyser)return;
+ var hz=audio.sampleRate/analyser.fftSize,high=Math.min(16000,audio.sampleRate*.47);
+ var edges=[32,250,500,2000,4000,8000,high].filter(function(v,i,a){return v<=high&&(i===0||v>a[i-1]);});
+ if(edges[edges.length-1]!==high)edges.push(high);
+ var counts=cols===40?[11,4,9,5,5,6]:cols===32?[9,3,7,4,4,5]:[6,2,5,3,3,3];
+ if(edges.length!==7){edges=[32,high];counts=[cols];}
+ bands=[];noise=new Array(cols).fill(-106);dbs=new Array(cols).fill(-150);groupPeaks=new Array(counts.length).fill(-150);
+ var first=Math.max(1,Math.ceil(edges[0]/hz));
+ for(var g=0;g<counts.length;g++){
+  var lo=edges[g],hi=edges[g+1],end=Math.min(analyser.frequencyBinCount,Math.ceil(hi/hz));
+  for(var j=0;j<counts[g];j++){
+   var edge=lo*Math.pow(hi/lo,(j+1)/counts[g]);
+   var next=j===counts[g]-1?end:clamp(Math.round(edge/hz),first+1,end-(counts[g]-j-1));
+   // Merkezi gerçek FFT bin'lerinden hesapla, yanlış frekans etiketleri oluşmasın.
+   bands.push({a:first,b:next,center:Math.sqrt(first*Math.max(first,next-1))*hz,group:g});first=next;
+  }
+ }
+}
+function analyse(dt){
+ analyser.getFloatFrequencyData(spectrum);analyser.getFloatTimeDomainData(wave);
+ var total=0;for(var k=0;k<wave.length;k++)total+=wave[k]*wave[k];
+ var rms=10*Math.log10(Math.max(1e-15,total/wave.length));
+ // Histerezisli sessizlik kapısı. RMS yalnızca sessizlik için kullanılır.
+ if(rms>-66){gate=true;quiet=0;}else if(rms<-73){quiet+=dt;if(quiet>.14)gate=false;}else{quiet=0;}
+ groupPeaks.fill(-150);
+ for(var i=0;i<cols;i++){
+  var b=bands[i],power=0,peak=0;
+  for(var j=b.a;j<b.b;j++){
+   var v=spectrum[j];if(!isFinite(v))continue;
+   var p=Math.pow(10,v/10);power+=p;if(p>peak)peak=p;
+  }
+  // Güç ortalaması ve tepe enerjisi: geniş bantlar sırf daha çok bin içerdiği için şişmez.
+  var avg=power/Math.max(1,b.b-b.a);
+  var db=10*Math.log10(Math.max(1e-15,.60*peak+.40*avg));
+  dbs[i]=db;groupPeaks[b.group]=Math.max(groupPeaks[b.group],db);
+  // Gürültü tabanını yalnızca sessizlikte, sınırlı ve yavaş güncelle.
+  if(!gate)noise[i]=smooth(noise[i],clamp(db,-115,-82),dt,3.5);
+ }
+ // %60 hassasiyet için sabit dB çalışma aralığı. Ortak AGC veya
+ // her kolonun kendi maksimumunu %100 yapan normalizasyon yok.
+ var lower=-66-30*SENSITIVITY,upper=-12-20*SENSITIVITY;
+ for(var i=0;i<cols;i++){
+  var b=bands[i],f=b.center,db=dbs[i];
+  var floor=Math.max(-96,noise[i]+12);
+  var clean=clamp((db-floor)/15,0,1);
+  // Hafif mikrofon/spektrum eğimi telafisi, düşük enerjiyi yapay şişirmez.
+  var tilt=clamp(1.25*Math.log(f/350)/Math.LN2,-4,6);
+  var x=clamp((db+tilt-lower)/(upper-lower),0,1.5);
+  // Yumuşak tepe sıkıştırma; yüksek seslerde tavana yığılmayı azaltır.
+  var compressed=x<=.72?x:.72+.28*(1-Math.exp(-(x-.72)/.28));
+  // Yalnızca aynı frekans grubunda zayıf sızıntıları azalt. Bas, tizleri bastırmaz.
+  var local=clamp((db-groupPeaks[b.group]+48)/34,0,1);
+  var target=gate?Math.min(.985,Math.pow(compressed,1.18)*clean*Math.pow(local,1.2)):0;
+  var attack=f<250?.025:f<4000?.038:.020;
+  var release=f<250?.19:f<4000?.17:.12;
+  levels[i]=smooth(levels[i],target,dt,target>levels[i]?attack:(gate?release:.10));
+  if(levels[i]<.003)levels[i]=0;
+ }
+}
+function draw(active){
+ ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+ var showGrid=active||levels.some(function(v){return v>.008;});
+ for(var i=0;i<cols;i++){
+  var x=x0+i*cellW+(cellW-segW)/2;
+  // Sabit, sönük LED ızgarası; tek başına düşen tepe göstergesi yok.
+  if(showGrid)for(var r=0;r<rows;r++){
+   var y=baseline-(r+1)*cellH+(cellH-segH)/2;
+   ctx.fillStyle=dark[i][r];ctx.fillRect(x,y,segW,segH);
+  }
+  // Yuvarlama yok: tek sürekli yükseklik, alt kenara sabitlenmiş.
+  var height=clamp(levels[i],0,1)*rows*cellH;
+  if(height<.01)continue;
+  var top=baseline-height;
+  ctx.save();ctx.beginPath();ctx.rect(x-.55,top,segW+1.1,height);ctx.clip();
+  for(var r=0;r<Math.ceil(height/cellH);r++){
+   var y=baseline-(r+1)*cellH;
+   // Segment görünümü korunur; aralıklar kolonun gövdesini koparmaz.
+   ctx.fillStyle=glow[i][r];ctx.fillRect(x-.55,y,segW+1.1,cellH+.05);
+   ctx.fillStyle=palette[i][r];ctx.fillRect(x,y,segW,cellH+.05);
+   ctx.fillStyle='rgba(0,0,0,.53)';ctx.fillRect(x,y,segW,cellH*.19);
+   ctx.fillStyle='rgba(255,255,255,.12)';ctx.fillRect(x,y+cellH*.19,segW,Math.max(.3,cellH*.09));
+  }
+  // Hareketli tek üst sınır; segment aralığına denk gelse de görünür.
+  var tip=Math.min(rows-1,Math.floor(height/cellH));
+  ctx.fillStyle=palette[i][tip];ctx.fillRect(x,top,segW,Math.min(height,Math.max(.65,cellH*.10)));
+  ctx.restore();
+ }
+}
+function frame(t){if(!running)return;var dt=last?clamp((t-last)/1000,.001,.10):.016;last=t;analyse(dt);draw(gate);raf=requestAnimationFrame(frame);}
+function say(s){msg.textContent=s;}
+function fullscreen(){
+ var el=document.documentElement,fn=el.requestFullscreen||el.webkitRequestFullscreen||el.webkitRequestFullScreen;
+ if(document.fullscreenElement||document.webkitFullscreenElement){var exit=document.exitFullscreen||document.webkitExitFullscreen;if(exit)try{Promise.resolve(exit.call(document)).catch(function(){});}catch(e){}return;}
+ if(fn){try{Promise.resolve(fn.call(el)).catch(function(){if(!running)say('Tam ekran desteklenmiyor; mikrofonla normal ekranda devam edebilirsiniz.');});}catch(e){}}
+ else if(!running)say('Bu tarayıcı tam ekranı desteklemiyor. iPhone’da Safari → Paylaş → Ana Ekrana Ekle seçeneğini deneyin.');
+}
+async function keepAwake(){if(!running||document.hidden||!navigator.wakeLock||wake)return;try{var w=await navigator.wakeLock.request('screen');if(!running){await w.release();return;}wake=w;w.addEventListener('release',function(){if(wake===w)wake=null;});}catch(e){}}
+async function stop(){running=false;cancelAnimationFrame(raf);clearTimeout(hideTimer);controls.hidden=true; if(stream)stream.getTracks().forEach(function(t){t.stop();});if(source)try{source.disconnect();}catch(e){}if(audio)try{await audio.close();}catch(e){}if(wake)try{await wake.release();}catch(e){}audio=null;stream=null;source=null;analyser=null;wake=null;gate=false;levels.fill(0);draw(false);start.hidden=false;}
+async function activate(wantFull){
+ if(busy||running)return;busy=true;go.disabled=true;goFull.disabled=true;say('');
+ // Fullscreen ve AudioContext doğrudan kullanıcı dokunuşunda başlatılır.
+ if(wantFull)fullscreen();
+ try{
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('Bu tarayıcı mikrofon erişimini desteklemiyor. HTTPS üzerinden Safari veya Chrome ile deneyin.');
+  var AC=window.AudioContext||window.webkitAudioContext;if(!AC)throw new Error('Bu tarayıcı Web Audio API desteklemiyor.');
+  audio=new AC();await audio.resume();
+  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});
+  source=audio.createMediaStreamSource(stream);analyser=audio.createAnalyser();
+  try{analyser.fftSize=16384;}catch(e){analyser.fftSize=8192;}
+  analyser.smoothingTimeConstant=0;spectrum=new Float32Array(analyser.frequencyBinCount);wave=new Float32Array(analyser.fftSize);
+  source.connect(analyser); // Çıkışa bağlanmaz: mikrofon sesi hoparlöre verilmez.
+  makeBands();if(audio.state==='suspended')await audio.resume();
+  stream.getAudioTracks().forEach(function(t){t.addEventListener('ended',function(){if(running)stop().then(function(){say('Mikrofon bağlantısı kesildi. Yeniden başlatın.');});});});
+  quiet=0;gate=false;last=0;running=true;start.hidden=true;controls.hidden=true;raf=requestAnimationFrame(frame);keepAwake();
+ }catch(e){await stop();say(e.name==='NotAllowedError'?'Mikrofon izni verilmedi. Tarayıcı ayarlarından izin verip tekrar deneyin.':e.name==='NotFoundError'?'Mikrofon bulunamadı. Bir ses giriş cihazı bağlayın.':(e.message||'Mikrofon başlatılamadı.'));}
+ finally{busy=false;go.disabled=false;goFull.disabled=false;}
+}
+function reveal(){if(!running)return;controls.hidden=false;clearTimeout(hideTimer);hideTimer=setTimeout(function(){controls.hidden=true;},3000);}
+go.addEventListener('click',function(){activate(false);});goFull.addEventListener('click',function(){activate(true);});
+canvas.addEventListener('click',reveal);document.getElementById('full').addEventListener('click',function(){fullscreen();reveal();});document.getElementById('stop').addEventListener('click',stop);
+window.addEventListener('resize',resize);document.addEventListener('visibilitychange',function(){if(!document.hidden&&running){if(audio&&audio.state==='suspended')audio.resume().catch(function(){});keepAwake();}});
+window.addEventListener('pagehide',function(){if(stream)stream.getTracks().forEach(function(t){t.stop();});});
+resize();
+})();
+</script>
+</body>
+</html>
